@@ -381,7 +381,10 @@ class ImageImportSession(
         val gatedGroups = ocr?.let {
             SnapshotCore.usableGroups(it, auW, auH, translating, skipEdgeGate = true, tag = TAG)
         }.orEmpty()
-        val groups = SnapshotCore.regionCenterFilter(gatedGroups, regionAu)
+        // Lines of one centred speech bubble arrive as one group each; join
+        // them so the bubble is translated as ONE sentence in ONE box
+        // (separate boxes overlap each other — see [ParagraphMerge]).
+        val groups = ParagraphMerge.merge(SnapshotCore.regionCenterFilter(gatedGroups, regionAu))
         val provenance = SnapshotCore.snapshotProvenance(context, ocr, srcId, OcrTokenScope.IMPORT)
         if (ocr == null || groups.isEmpty()) {
             // A no-text verdict OWNS the display exactly like a successful

@@ -4,15 +4,19 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.addCallback
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.IntentCompat
 import androidx.core.view.ViewCompat
@@ -35,9 +39,15 @@ import com.playtranslate.themeColor
 import com.playtranslate.ui.DismissReason
 import com.playtranslate.ui.OverlayAlert
 import com.playtranslate.ui.OverlayRenderConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * The import-image translation tool (Settings → Tools → Import image, plus
@@ -102,6 +112,35 @@ class ImageImportActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             if (uris.isNotEmpty()) loadFromUris(uris)
         }
+
+    // Save the translated document: the picker returns a writable URI for
+    // the chosen name, then the exporter streams every page into it.
+    private val savePdf =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
+            onSaveTarget(uri, TranslatedDocumentExporter.Format.PDF)
+        }
+
+    private val saveCbz =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("application/vnd.comicbook+zip"),
+        ) { uri ->
+            onSaveTarget(uri, TranslatedDocumentExporter.Format.CBZ)
+        }
+
+    /** Files picked on the landing for "Translate and save" (no review).
+     *  Null whenever the save flow was started from an open review. */
+    private var pendingSaveUris: List<Uri>? = null
+
+    private val pickForSave =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) {
+                pendingSaveUris = uris
+                showSaveChooser()
+            }
+        }
+
+    private var exportJob: Job? = null
+    private var exportDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         applyTheme(this)
@@ -229,6 +268,23 @@ class ImageImportActivity : AppCompatActivity() {
             )
         }
         pasteChip.setOnClickListener { pasteFromClipboard() }
+        // From an open review: save THAT document.
+        findViewById<ImageButton>(R.id.importSave).setOnClickListener {
+            pendingSaveUris = null
+            showSaveChooser()
+        }
+        // From the landing: pick, translate everything, save — no review.
+        findViewById<Button>(R.id.importTranslateSave).setOnClickListener {
+            pickForSave.launch(
+                arrayOf(
+                    "image/*",
+                    "application/pdf",
+                    "application/zip",
+                    "application/x-cbz",
+                    "application/vnd.comicbook+zip",
+                ),
+            )
+        }
 
         // Entry routing: a share lands straight in review; a process-death
         // recreate restores from the review's own saved frame file (the
@@ -331,6 +387,8 @@ class ImageImportActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        exportDialog?.dismiss()
+        exportDialog = null
         pageGrid?.destroy()
         pageGrid = null
         gearMenu?.destroy()
@@ -357,6 +415,143 @@ class ImageImportActivity : AppCompatActivity() {
         prevPage.alpha = if (current > 0) 1f else 0.35f
         nextPage.isEnabled = current < count - 1
         nextPage.alpha = if (current < count - 1) 1f else 0.35f
+    }
+
+    // ── Save translated document (PDF / CBZ) ────────────────────────────
+
+    private fun showSaveChooser() {
+        val fromLanding = pendingSaveUris != null
+        if ((!fromLanding && !controller.isReviewing) || exportJob?.isActive == true) {
+            pendingSaveUris = null
+            return
+        }
+        val items = arrayOf(
+            getString(R.string.image_import_save_pdf),
+            getString(R.string.image_import_save_cbz),
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.image_import_save_title)
+            .setItems(items) { _, which ->
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                if (which == 0) savePdf.launch("PlayTranslate-$stamp.pdf")
+                else saveCbz.launch("PlayTranslate-$stamp.cbz")
+            }
+            .setOnCancelListener { pendingSaveUris = null }
+            .show()
+    }
+
+    /** The save picker came back: [uri] is the file to write (null = the
+     *  user backed out). Routes to the landing flow (picked files, no
+     *  review) or to the open review's document. */
+    private fun onSaveTarget(uri: Uri?, format: TranslatedDocumentExporter.Format) {
+        val uris = pendingSaveUris
+        pendingSaveUris = null
+        if (uri == null) return
+        if (uris != null) {
+            runExport(uri, format, cached = emptyMap(), ownsSource = true) { openUris(uris) }
+        } else {
+            val src = controller.pageSource ?: return
+            // The page cache is main-thread-only: snapshot it before leaving.
+            val cached = HashMap<Int, ImageImportSession.CachedScene>()
+            for (i in 0 until src.pageCount) controller.cachedScene(i)?.let { cached[i] = it }
+            runExport(uri, format, cached, ownsSource = false) { OpenResult.Ready(src) }
+        }
+    }
+
+    /** Same routing as [loadFromUris], minus the review. Blocking — IO. */
+    private fun openUris(uris: List<Uri>): OpenResult {
+        if (uris.size == 1) return openPageSource(this, uris[0])
+        val kinds = uris.map { uri ->
+            val mime = runCatching { contentResolver.getType(uri) }.getOrNull()
+            classifySource(mime, displayNameOf(this, uri))
+        }
+        return if (multiSelectionRejects(kinds)) {
+            OpenResult.Failure(OpenResult.FailureReason.MIXED_SELECTION)
+        } else {
+            OpenResult.Ready(MultiImagePageSource(this, uris))
+        }
+    }
+
+    private fun runExport(
+        uri: Uri,
+        format: TranslatedDocumentExporter.Format,
+        cached: Map<Int, ImageImportSession.CachedScene>,
+        ownsSource: Boolean,
+        open: () -> OpenResult,
+    ) {
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val label = TextView(this).apply { text = getString(R.string.image_import_export_opening) }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+            addView(label)
+            addView(bar)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.image_import_export_title)
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton(android.R.string.cancel) { _, _ -> exportJob?.cancel() }
+            .create()
+        exportDialog = dialog
+        dialog.show()
+
+        exportJob = lifecycleScope.launch {
+            var src: PageSource? = null
+            var result: TranslatedDocumentExporter.Result? = null
+            var error: Throwable? = null
+            var openFailure: OpenResult.FailureReason? = null
+            try {
+                val opened = withContext(Dispatchers.IO) { open() }
+                if (opened is OpenResult.Ready) {
+                    src = opened.source
+                    val total = opened.source.pageCount
+                    bar.isIndeterminate = false
+                    bar.max = total
+                    label.text = getString(R.string.image_import_export_progress, 0, total)
+                    result = withContext(Dispatchers.IO) {
+                        val out = contentResolver.openOutputStream(uri, "w")
+                            ?: throw IOException("Cannot open output")
+                        out.use {
+                            TranslatedDocumentExporter(applicationContext)
+                                .export(opened.source, cached, format, it) { done, all ->
+                                    runOnUiThread {
+                                        bar.progress = done
+                                        label.text = getString(R.string.image_import_export_progress, done, all)
+                                    }
+                                }
+                        }
+                    }
+                } else if (opened is OpenResult.Failure) {
+                    openFailure = opened.reason
+                }
+            } catch (e: CancellationException) {
+                // Cancelled by the user (or the activity dying): drop the partial file.
+                runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+                throw e
+            } catch (e: Exception) {
+                error = e
+            } finally {
+                dialog.dismiss()
+                if (exportDialog === dialog) exportDialog = null
+                if (ownsSource) src?.closeAsync()
+            }
+            val r = result
+            val msg = when {
+                openFailure != null -> getString(failureText(openFailure))
+                error != null || r == null || r.written == 0 -> getString(R.string.image_import_export_failed)
+                r.untranslated > 0 -> getString(R.string.image_import_export_done_partial, r.written, r.untranslated)
+                else -> getString(R.string.image_import_export_done, r.written)
+            }
+            // Nothing usable was written: don't leave an empty file behind.
+            if (openFailure != null || error != null || r == null || r.written == 0) {
+                runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+            }
+            Toast.makeText(this@ImageImportActivity, msg, Toast.LENGTH_LONG).show()
+        }
     }
 
     // ── File sources ────────────────────────────────────────────────────

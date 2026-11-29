@@ -3563,6 +3563,18 @@
     <string name="image_import_next_page_cd">Next page</string>
     <!-- Content description of the page chip's count label; tapping opens the page grid. -->
     <string name="image_import_page_grid_cd">Show all pages</string>
+    <!-- Save the translated document (every page, translation baked in). -->
+    <string name="image_import_save_cd">Save translated document</string>
+    <string name="image_import_translate_save">Translate and save</string>
+    <string name="image_import_export_opening">Opening file…</string>
+    <string name="image_import_save_title">Save translated document as</string>
+    <string name="image_import_save_pdf">PDF</string>
+    <string name="image_import_save_cbz">CBZ (comic archive)</string>
+    <string name="image_import_export_title">Saving translation…</string>
+    <string name="image_import_export_progress">Page %1$d of %2$d</string>
+    <string name="image_import_export_done">Saved %1$d pages</string>
+    <string name="image_import_export_done_partial">Saved %1$d pages (%2$d without a translation)</string>
+    <string name="image_import_export_failed">Couldn\'t save the translated document.</string>
     <!-- Body of the slow-OCR rescue alert in the IMPORT tool, mirroring
          slow_ocr_prompt_message_camera; the change-your-mind path is the settings gear
          on the import screen (the switch writes the import tool's own engine).

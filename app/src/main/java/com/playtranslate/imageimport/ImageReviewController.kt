@@ -93,6 +93,11 @@ class ImageReviewController(
     /** The document under review, for the page grid's thumbnails. */
     val pageSource: PageSource? get() = source
 
+    /** The completed scene cached for page [n], or null when that page has
+     *  not been translated during this review. Main thread only — the
+     *  document export snapshots these before leaving it. */
+    fun cachedScene(n: Int): ImageImportSession.CachedScene? = pageResults.get(n)
+
     /** Orientation request to restore when the review closes. While
      *  reviewing, the activity is pinned to its load-time orientation — a
      *  rotation would recreate the activity mid-review; the landing rotates

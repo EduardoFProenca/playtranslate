@@ -321,7 +321,10 @@ class ImageImportSession(
     override suspend fun translateForPanel(text: String): CaptureResultOverlay.PanelTranslation? {
         val d = translator.translateDetailed(listOf(text)).firstOrNull() ?: return null
         if (d.text.isEmpty()) return null
-        return CaptureResultOverlay.PanelTranslation(d.text, d.note, d.backendDisplayName)
+        // Import tool: translated text is always lower case.
+        return CaptureResultOverlay.PanelTranslation(
+            TranslationCase.lower(d.text, prefs.targetLang), d.note, d.backendDisplayName,
+        )
     }
 
     // ── The cycle ───────────────────────────────────────────────────────
@@ -459,7 +462,11 @@ class ImageImportSession(
         val overlayData = com.playtranslate.OneShotOverlayData(emptyList(), 0, 0, auW, auH, auW, auH, emptyList())
         state.value = CaptureState.Translating(originalText, segments, provenance, overlayData)
 
+        // Lower-cased once, here, so everything downstream (overlay boxes,
+        // panel text, the page cache the export reuses) is already lower case.
+        val targetLang = prefs.targetLang
         val perGroup = translator.translateDetailed(groups.map { it.text })
+            .map { it.copy(text = TranslationCase.lower(it.text, targetLang)) }
         // Superseded while translating: mirror the post-recognise check for
         // the remaining side effects. NO History write here — deliberate,
         // see the class doc.

@@ -154,12 +154,19 @@ class TranslatedDocumentExporter(context: Context) {
         cached: ImageImportSession.CachedScene?,
         documentLayoutBias: Boolean,
     ): Boxes {
+        // The saved document is lower case regardless of where the text came
+        // from (a review-cached scene or a fresh translation below).
+        val targetLang = prefs.targetLang
         if (cached != null) {
             // Same recipe as ImageImportSession.showTranslationBoxes.
             val groups = cached.gatedOcr.groups.filter { it.text.isNotBlank() }
             val boxes = SnapshotCore.buildPlaceholderBoxes(groups, cached.groupColors)
                 .mapIndexed { idx, ph ->
-                    ph.copy(translatedText = cached.perGroup.getOrNull(idx)?.text.orEmpty())
+                    ph.copy(
+                        translatedText = TranslationCase.lower(
+                            cached.perGroup.getOrNull(idx)?.text.orEmpty(), targetLang,
+                        ),
+                    )
                 }
                 .filter { it.translatedText.isNotBlank() }
             return Pair(boxes, Pair(cached.auW, cached.auH))
@@ -194,7 +201,11 @@ class TranslatedDocumentExporter(context: Context) {
         val perGroup = translator.translateDetailed(groups.map { it.text })
         val boxes = SnapshotCore.buildPlaceholderBoxes(groups, colors)
             .mapIndexed { idx, ph ->
-                ph.copy(translatedText = perGroup.getOrNull(idx)?.text.orEmpty())
+                ph.copy(
+                    translatedText = TranslationCase.lower(
+                        perGroup.getOrNull(idx)?.text.orEmpty(), targetLang,
+                    ),
+                )
             }
             .filter { it.translatedText.isNotBlank() }
         return Pair(boxes, Pair(w, h))

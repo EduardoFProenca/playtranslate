@@ -127,15 +127,36 @@ class ImageImportActivity : AppCompatActivity() {
             onSaveTarget(uri, TranslatedDocumentExporter.Format.CBZ)
         }
 
+    // A CBZ named *.zip is saved through a zip-typed picker: the provider
+    // may otherwise "fix" the extension to match the declared type.
+    private val saveZip =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+            onSaveTarget(uri, TranslatedDocumentExporter.Format.CBZ)
+        }
+
     /** Files picked on the landing for "Translate and save" (no review).
      *  Null whenever the save flow was started from an open review. */
     private var pendingSaveUris: List<Uri>? = null
+
+    /** Display name of the single file picked for [pendingSaveUris]; null
+     *  for several files (there is no one name to keep). */
+    private var pendingSaveName: String? = null
+
+    /** Display name of the document under review, resolved when it was
+     *  opened (IO thread, hence volatile). Null when there is no single
+     *  named file: pasted image, several images, a restored review. */
+    @Volatile private var openedName: String? = null
 
     private val pickForSave =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             if (uris.isNotEmpty()) {
                 pendingSaveUris = uris
-                showSaveChooser()
+                lifecycleScope.launch {
+                    pendingSaveName = if (uris.size == 1) {
+                        withContext(Dispatchers.IO) { displayNameOf(this@ImageImportActivity, uris[0]) }
+                    } else null
+                    showSaveChooser()
+                }
             }
         }
 
@@ -429,14 +450,33 @@ class ImageImportActivity : AppCompatActivity() {
             getString(R.string.image_import_save_pdf),
             getString(R.string.image_import_save_cbz),
         )
+        // Original name + "_<target language>"; the dated PlayTranslate name
+        // remains the fallback when there is no single original file name.
+        val originalName = if (fromLanding) pendingSaveName else openedName
+        val targetLang = prefs.targetLang
         AlertDialog.Builder(this)
             .setTitle(R.string.image_import_save_title)
             .setItems(items) { _, which ->
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
-                if (which == 0) savePdf.launch("PlayTranslate-$stamp.pdf")
-                else saveCbz.launch("PlayTranslate-$stamp.cbz")
+                val fallback = "PlayTranslate-$stamp"
+                if (which == 0) {
+                    savePdf.launch(
+                        ExportFileName.build(
+                            originalName, targetLang, ExportFileName.Container.PDF, fallback,
+                        ),
+                    )
+                } else {
+                    val name = ExportFileName.build(
+                        originalName, targetLang, ExportFileName.Container.ARCHIVE, fallback,
+                    )
+                    if (name.endsWith(".zip", ignoreCase = true)) saveZip.launch(name)
+                    else saveCbz.launch(name)
+                }
             }
-            .setOnCancelListener { pendingSaveUris = null }
+            .setOnCancelListener {
+                pendingSaveUris = null
+                pendingSaveName = null
+            }
             .show()
     }
 
@@ -446,6 +486,7 @@ class ImageImportActivity : AppCompatActivity() {
     private fun onSaveTarget(uri: Uri?, format: TranslatedDocumentExporter.Format) {
         val uris = pendingSaveUris
         pendingSaveUris = null
+        pendingSaveName = null
         if (uri == null) return
         if (uris != null) {
             runExport(uri, format, cached = emptyMap(), ownsSource = true) { openUris(uris) }
@@ -556,8 +597,13 @@ class ImageImportActivity : AppCompatActivity() {
 
     // ── File sources ────────────────────────────────────────────────────
 
-    private fun loadFromUri(uri: Uri, declaredMime: String? = null) =
-        loadFrom { openPageSource(this, uri, declaredMime) }
+    /** [keepName] = false for sources whose name means nothing to the user
+     *  (a clipboard image): the export then falls back to the dated name. */
+    private fun loadFromUri(uri: Uri, declaredMime: String? = null, keepName: Boolean = true) =
+        loadFrom {
+            openedName = if (keepName) displayNameOf(this, uri) else null
+            openPageSource(this, uri, declaredMime)
+        }
 
     /** Multi-selection: one pick routes normally (image/PDF/CBZ); several
      *  review as an images-as-pages document, after rejecting selections
@@ -571,6 +617,7 @@ class ImageImportActivity : AppCompatActivity() {
             loadFromUri(uris[0])
         } else {
             loadFrom {
+                openedName = null // several images: no single name to keep
                 val kinds = uris.map { uri ->
                     val mime = runCatching { contentResolver.getType(uri) }.getOrNull()
                     classifySource(mime, displayNameOf(this, uri))
@@ -589,6 +636,7 @@ class ImageImportActivity : AppCompatActivity() {
      *  process death by design; the user re-picks). A purged or swept file
      *  degrades to the landing like any bad source. */
     private fun restoreFromFile(file: java.io.File) = loadFrom {
+        openedName = null // an app-private frame file: its name is not the user's
         when (val r = UprightImageDecoder.decode(file)) {
             is UprightImageDecoder.Result.Success ->
                 OpenResult.Ready(ImagePageSource(r.bitmap))
@@ -692,7 +740,7 @@ class ImageImportActivity : AppCompatActivity() {
             (0 until d.mimeTypeCount).map { d.getMimeType(it) }
                 .firstOrNull { it.startsWith("image/") }
         } ?: "image/*"
-        loadFromUri(uri, imageMime)
+        loadFromUri(uri, imageMime, keepName = false)
     }
 
     // ── Read settings (language / OCR / flavor) ─────────────────────────
